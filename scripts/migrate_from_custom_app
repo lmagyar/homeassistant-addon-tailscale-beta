@@ -1,0 +1,451 @@
+#!/usr/bin/env bashio
+
+################################################################################
+# Parameters
+################################################################################
+
+readonly ssh_min_version="24.1.0"
+
+readonly from="09716aab_tailscale" # custom
+readonly from_min_version="0.26.0"
+readonly from_max_version="0.99.99"
+
+readonly to="5a1729ad_tailscale-beta" # forked BETA
+readonly to_repository="https://github.com/lmagyar/homeassistant-addon-tailscale-beta"
+
+# Default values for optional options
+# Options with default values defined in the "from" app can be missing, those defaults are automatically merged in
+# Tailscale: These default values are implemented in code before v0.28.0
+readonly from_defaults="$(jq -rcM <<"EOFROMDEFAULTS"
+  {
+    "accept_dns": true,
+    "accept_routes": true,
+    "advertise_exit_node": true,
+    "advertise_connector": true,
+    "advertise_routes": ["local_subnets"],
+    "log_level": "info",
+    "login_server": "https://controlplane.tailscale.com",
+    "share_homeassistant": "disabled",
+    "share_on_port": "443",
+    "snat_subnet_routes": true,
+    "stateful_filtering": false,
+    "tags": [],
+    "taildrop": true,
+    "userspace_networking": true
+  }
+EOFROMDEFAULTS
+)"
+
+# After this patch, the options can't contain invalid fields
+# Options with default values defined in the "to" app can be missing, those defaults are automatically merged in
+# Tailscale: Rename tags to advertise_tags if advertise_tags doesn't exists already
+readonly from_patch='
+  if has("advertise_tags") | not then .advertise_tags = .tags | del(.tags) end |
+  if .taildrive | has("local_apps") | not then .taildrive.local_apps = .taildrive.addons | del(.taildrive.addons) end |
+  if .taildrive | has("app_configs") | not then .taildrive.app_configs = .taildrive.addon_configs | del(.taildrive.addon_configs) end |
+  if has("log_suppression") | not then .log_suppression = (.log_level != "debug" and .log_level != "trace") | del(.log_level) end'
+
+# Addresses to be removed from system network config
+readonly dns_ipv4="100.100.100.100"
+readonly dns_ipv6="fd7a:115c:a1e0::53"
+
+
+
+
+################################################################################
+# Initialization
+################################################################################
+
+export LOG_FORMAT="{LEVEL}: {MESSAGE}"
+export LOG_LEVEL=5 # INFO
+
+__BASHIO_LOG_FORMAT="${LOG_FORMAT}"
+__BASHIO_LOG_LEVEL="${LOG_LEVEL}"
+
+bashio::log.notice "****************************************************************************************************"
+bashio::log.notice
+bashio::log.notice "If the migration script fails, fix the problem that caused it to fail, and start the script again!"
+bashio::log.notice "The migration script can be run multiple times, you will end up in the same state!"
+bashio::log.notice
+bashio::log.notice "****************************************************************************************************"
+
+bashio::cache.flush_all
+
+################################################################################
+# Function definitions
+################################################################################
+
+function wait_for_backup() {
+  local uuid=${1}
+  local done
+  local errors
+
+  while true
+  do
+    if ! done=$(bashio::job.done "${uuid}")
+    then
+      bashio::exit.nok "Can't get backup job info"
+    elif bashio::var.equals "${done}" "true"; then
+      errors=$(bashio::job.errors "${uuid}")
+      if bashio::var.is_empty "${errors}"; then
+        break
+      else
+        bashio::log.fatal "Backup job has failed"
+        for message in $(bashio::jq "${errors}" ".[].message"); do
+          bashio::log.fatal "${message}"
+        done
+        bashio::exit.nok
+      fi
+    else
+      sleep 2
+    fi
+  done
+}
+
+################################################################################
+# Check running environment
+################################################################################
+
+bashio::try bashio::supervisor.ping
+if bashio::try.failed; then
+  bashio::log.fatal
+  bashio::log.fatal "Supervisor is not accessible, check your configuration"
+  bashio::exit.nok
+fi
+
+app_slug="$(bashio::app.slug)"
+if ! bashio::var.equals "${app_slug}" "a0d7b954_ssh"; then
+  bashio::log.fatal
+  bashio::log.fatal "You are not running this script within the Advanced SSH & Web Terminal app!"
+  bashio::log.fatal
+  bashio::log.fatal "Install the Advanced SSH & Web Terminal app and disable it's protection mode"
+  bashio::exit.nok
+fi
+
+# v21.0.4 contains the oldest bashio this script can run with
+app_version="$(bashio::app.version)"
+if ! printf '%s\n' "${ssh_min_version}" "${app_version}" | sort -c -V 2> /dev/null; then
+  bashio::log.fatal
+  bashio::log.fatal "You are running this script in an old version of the Advanced SSH & Web Terminal app!"
+  bashio::log.fatal
+  bashio::log.fatal "Please update Advanced SSH & Web Terminal app to the latest version!"
+  bashio::exit.nok
+fi
+
+app_protected="$(bashio::app.protected "self")"
+if bashio::var.true "${app_protected}"; then
+  bashio::log.fatal
+  bashio::log.fatal "Protection mode is enabled!"
+  bashio::log.fatal
+  bashio::log.fatal "To be able to use this script, you need to disable protection mode on the"
+  bashio::log.fatal "Advanced SSH & Web Terminal app. Without it, the script is unable to access Docker."
+  bashio::log.fatal
+  bashio::log.fatal "Steps:"
+  bashio::log.fatal " - Go to the Supervisor Panel."
+  bashio::log.fatal " - Click on the Advanced SSH & Web Terminal app."
+  bashio::log.fatal " - Set the 'Protection mode' switch to off."
+  bashio::log.fatal " - Restart the app."
+  bashio::exit.nok
+fi
+
+if ! docker exec -i `docker ps -q -f name="^hassio_supervisor$"` /bin/bash -c "[[ -d '/data/apps/data' ]]"; then
+  bashio::exit.nok "Supervisor's internals have changed, can't find the '/data/apps/data' folder, raise an issue in the script's GitHub repository!"
+fi
+
+################################################################################
+# Check "from" app and it's version
+################################################################################
+
+if ! bashio::repositories \
+  | grep -q "${from:0:8}"
+then
+  bashio::exit.nok "Repository of app ${from} is not installed"
+fi
+
+from_name=$(bashio::app.name "${from}")
+
+from_installed="$(bashio::app.installed "${from}")"
+if bashio::var.false "${from_installed}"; then
+  bashio::exit.nok "App ${from} (${from_name}) is not installed"
+fi
+
+from_current_version=$(bashio::app.version "${from}")
+if ! printf '%s\n' "${from_min_version}" "${from_current_version}" "${from_max_version}" | sort -c -V 2> /dev/null; then
+  bashio::exit.nok "App ${from} (${from_name}) version ${from_current_version} has to be between ${from_min_version} and ${from_max_version}"
+fi
+
+################################################################################
+# Ensure "to" repository is added
+################################################################################
+
+if ! bashio::repositories \
+  | grep -q "${to:0:8}"
+then
+  bashio::log.info "Installing app repository ${to_repository} of app ${to}..."
+  bashio::repository.add "${to_repository}" | sed -e "/^$/d"
+else
+  bashio::log.info "App repository ${to_repository} of app ${to} is already installed"
+fi
+
+################################################################################
+# Install or backup "to" app
+################################################################################
+
+to_name=$(bashio::app.name "${to}")
+
+to_installed="$(bashio::app.installed "${to}")"
+if bashio::var.false "${to_installed}"; then
+  bashio::log.info "Installing app ${to} (${to_name})..."
+  bashio::app.install "${to}" | sed -e "/^$/d"
+else
+  to_state="$(bashio::app.state "${to}")"
+  if bashio::var.equals "${to_state}" "started" \
+    || bashio::var.equals "${to_state}" "startup"
+  then
+    bashio::log.info "Stopping app ${to} (${to_name})..."
+    bashio::app.stop "${to}" | sed -e "/^$/d"
+  fi
+  bashio::log.info "Backing up app ${to} (${to_name})..."
+  if ! response="$(bashio::backup.new_partial "$(bashio::var.json \
+    name "App ${to_name}" \
+    addons "^$(bashio::var.json_array "${to}")" \
+    homeassistant '^false' \
+    homeassistant_exclude_database '^true')")"
+  then
+    if bashio::var.has_value "${response}" \
+      && bashio::jq.exists "${response}" '.job_id' 2> /dev/null
+    then
+      backup_job=$(bashio::jq "${response}" '.job_id')
+      wait_for_backup "${backup_job}"
+    fi
+    bashio::exit.nok "Backup job has failed"
+  fi
+  bashio::apps.reload | sed -e "/^$/d"
+  update_available=$(bashio::app.update_available "${to}")
+  if bashio::var.true "${update_available}"; then
+    bashio::log.info "Updating app ${to} (${to_name}) to the latest version..."
+    bashio::app.update "${to}" | sed -e "/^$/d"
+  fi
+fi
+
+################################################################################
+# Stop, disable, backup "from" app
+################################################################################
+
+from_state=$(bashio::app.state "${from}")
+if bashio::var.equals "${from_state}" "started" \
+  || bashio::var.equals "${from_state}" "startup"
+then
+  bashio::log.info "Stopping app ${from} (${from_name})..."
+  bashio::app.stop "${from}" | sed -e "/^$/d"
+fi
+
+from_boot=$(bashio::app.boot "${from}")
+if ! bashio::var.equals "${from_boot}" "manual"; then
+  bashio::log.info "Disabling start on boot for app ${from} (${from_name})..."
+  bashio::app.boot "${from}" "manual" | sed -e "/^$/d"
+fi
+
+from_watchdog=$(bashio::app.watchdog "${from}")
+if bashio::var.true "${from_watchdog}"; then
+  bashio::log.info "Disabling watchdog for app ${from} (${from_name})..."
+  bashio::app.watchdog "${from}" "false" | sed -e "/^$/d"
+fi
+
+from_auto_update=$(bashio::app.auto_update "${from}")
+if bashio::var.true "${from_auto_update}"; then
+  bashio::log.info "Disabling auto update for app ${from} (${from_name})..."
+  bashio::app.auto_update "${from}" "false" | sed -e "/^$/d"
+fi
+
+from_ingress_panel=$(bashio::app.ingress_panel "${from}")
+if bashio::var.true "${from_ingress_panel}"; then
+  bashio::log.info "Removing from the sidebar the app ${from} (${from_name})..."
+  bashio::app.ingress_panel "${from}" "false" | sed -e "/^$/d"
+fi
+
+from_options=$(bashio::app.options "${from}")
+from_network=$(bashio::app.network "${from}")
+from_audio_input=$(bashio::app.audio_input "${from}")
+from_audio_output=$(bashio::app.audio_output "${from}")
+
+bashio::log.info "Backing up app ${from} (${from_name})..."
+if ! response="$(bashio::backup.new_partial "$(bashio::var.json \
+  name "App ${from_name}" \
+  addons "^$(bashio::var.json_array "${from}")" \
+  homeassistant '^false' \
+  homeassistant_exclude_database '^true')")"
+then
+  backup_job=$(bashio::jq "${response}" '.job_id')
+  wait_for_backup "${backup_job}"
+  bashio::exit.nok "Backup job has failed"
+fi
+
+################################################################################
+# Copy app configuration
+################################################################################
+
+bashio::log.info "Copying app configuration from ${from} (${from_name}) to ${to} (${to_name})..."
+
+function merge_options() {
+  local -n merge_left=${1}
+  local -n merge_right=${2}
+  jq -srcM 'map(to_entries) | flatten | group_by(.key) | map({key: .[0].key, value: .[0].value}) | from_entries' <<< "${merge_left}${merge_right}"
+}
+
+# start with "from" options (defaults are merged in by Supervisor)
+merged_options="${from_options}"
+
+# merge default options
+if bashio::var.has_value "${from_defaults}"; then
+  merged_options=$(merge_options merged_options from_defaults)
+fi
+
+# execute patch
+if bashio::var.has_value "${from_patch}"; then
+  merged_options=$(jq -rcM "${from_patch}" <<< "${merged_options}")
+fi
+
+# merge "to" user options (defaults are merged in by Supervisor)
+to_options=$(bashio::app.options "${to}")
+merged_options=$(merge_options merged_options to_options)
+
+bashio::app.options "${to}" "${merged_options}" | sed -e "/^$/d"
+
+bashio::log.info "Copying app network settings from ${from} (${from_name}) to ${to} (${to_name})..."
+bashio::app.network "${to}" "${from_network}" | sed -e "/^$/d"
+
+bashio::log.info "Copying app audio settings from ${from} (${from_name}) to ${to} (${to_name})..."
+bashio::app.audio_input "${to}" "${from_audio_input}" | sed -e "/^$/d"
+bashio::app.audio_output "${to}" "${from_audio_output}" | sed -e "/^$/d"
+
+################################################################################
+# Copy app data
+################################################################################
+
+bashio::log.info "Copying app internal data from ${from} (${from_name}) to ${to} (${to_name})..."
+
+if ! docker exec -i `docker ps -q -f name="^hassio_supervisor$"` /bin/bash -c " \
+  ( [[ -d '/data/apps/data/$from' ]] || { echo 'The /data/apps/data/$from directory does not exist!'; false; } ) && \
+  rm -rf /data/apps/data/$to && \
+  mkdir -p /data/apps/data/$to && \
+  cp -a /data/apps/data/$from/. /data/apps/data/$to "
+then
+  bashio::exit.nok "Executing script in Supervisor's container has failed"
+fi
+
+################################################################################
+# Check system network config
+################################################################################
+
+if bashio::var.has_value "${dns_ipv4}"; then
+  # select interfaces where it is used (ipv4)
+  for interface in $(bashio::network \
+    | jq -rcM ".interfaces[] | select(.ipv4.nameservers | index(\"${dns_ipv4}\")) | .interface")
+  do
+    bashio::log.notice "Configuring app provided DNS addresses for network interfaces is bad practice and causes issues"
+    bashio::log.notice "Please check your configuration based on the ${to} (${to_name}) app's documentation"
+    ipv4_method="$(bashio::network.ipv4_method "${interface}")"
+    if ! bashio::var.equals "${ipv4_method}" "static"; then
+      bashio::exit.nok "Interface ${interface} IPv4 configuration is not static, please remove manually the DNS server ${dns_ipv4} from ${interface} configuration"
+    else
+      bashio::log.warning "Removing DNS server ${dns_ipv4} from interface ${interface} configuration..."
+      # we have to send the whole config
+      bashio::network.ipv4 "${interface}" "$(bashio::network.ipv4 "${interface}" \
+        | jq -ercM "{address, nameservers, gateway} | del(.nameservers[.nameservers | index(\"${dns_ipv4}\")])")" \
+      | sed -e "/^$/d"
+    fi
+  done
+fi
+
+if bashio::var.has_value "${dns_ipv6}"; then
+  # select interfaces where it is used (ipv6)
+  for interface in $(bashio::network \
+    | jq -rcM ".interfaces[] | select(.ipv6.nameservers | index(\"${dns_ipv6}\")) | .interface")
+  do
+    bashio::log.notice "Configuring app provided DNS addresses for network interfaces is bad practice and causes issues"
+    bashio::log.notice "Please check your configuration based on the ${to} (${to_name}) app's documentation"
+    ipv6_method="$(bashio::network.ipv6_method "${interface}")"
+    if ! bashio::var.equals "${ipv6_method}" "static"; then
+      bashio::exit.nok "Interface ${interface} IPv6 configuration is not static, please remove manually the DNS server ${dns_ipv6} from ${interface} configuration"
+    else
+      bashio::log.warning "Removing DNS server ${dns_ipv6} from interface ${interface} configuration..."
+      # we have to send the whole config
+      bashio::network.ipv6 "${interface}" "$(bashio::network.ipv6 "${interface}" \
+        | jq -ercM "{address, nameservers, gateway} | del(.nameservers[.nameservers | index(\"${dns_ipv6}\")])")" \
+      | sed -e "/^$/d"
+    fi
+  done
+fi
+
+################################################################################
+# Enable, start "to" app
+################################################################################
+
+to_boot=$(bashio::app.boot "${to}")
+if ! bashio::var.equals "${from_boot}" "${to_boot}"; then
+  if bashio::var.equals "${from_boot}" "manual"; then
+    bashio::log.info "Disabling start on boot for app ${to} (${to_name})..."
+  else
+    bashio::log.info "Enabling start on boot for app ${to} (${to_name})..."
+  fi
+  bashio::app.boot "${to}" "${from_boot}" | sed -e "/^$/d"
+fi
+
+to_watchdog=$(bashio::app.watchdog "${to}")
+if ! bashio::var.equals "${from_watchdog}" "${to_watchdog}"; then
+  if bashio::var.false "${from_watchdog}"; then
+    bashio::log.info "Disabling watchdog for app ${to} (${to_name})..."
+  else
+    bashio::log.info "Enabling watchdog for app ${to} (${to_name})..."
+  fi
+  bashio::app.watchdog "${to}" "${from_watchdog}" | sed -e "/^$/d"
+fi
+
+to_auto_update=$(bashio::app.auto_update "${to}")
+if ! bashio::var.equals "${from_auto_update}" "${to_auto_update}"; then
+  if bashio::var.false "${from_auto_update}"; then
+    bashio::log.info "Disabling auto update for app ${to} (${to_name})..."
+  else
+    bashio::log.info "Enabling auto update for app ${to} (${to_name})..."
+  fi
+  bashio::app.auto_update "${to}" "${from_auto_update}" | sed -e "/^$/d"
+fi
+
+to_ingress_panel=$(bashio::app.ingress_panel "${to}")
+if ! bashio::var.equals "${from_ingress_panel}" "${to_ingress_panel}"; then
+  if bashio::var.false "${from_ingress_panel}"; then
+    bashio::log.info "Removing from the sidebar the app ${to} (${to_name})..."
+  else
+    bashio::log.info "Adding to the sidebar the app ${to} (${to_name})..."
+  fi
+  bashio::app.ingress_panel "${to}" "${from_ingress_panel}" | sed -e "/^$/d"
+fi
+
+if bashio::var.equals "${from_state}" "started"; then
+  bashio::log.info "Starting app ${to} (${to_name})..."
+  bashio::app.start "${to}" | sed -e "/^$/d"
+  # There is a bug in Supervisor, in case the app fails to start up and gets into "error" state, Supervisor returns OK
+  # So we have to check the state directly
+  bashio::cache.flush_all
+  to_state="$(bashio::app.state "${to}")"
+  if ! bashio::var.equals "${to_state}" "started" \
+    && ! bashio::var.equals "${to_state}" "startup"
+  then
+    bashio::exit.nok "Starting app ${to} (${to_name}) has failed, app has state '${to_state}', please check the app's log"
+  fi
+fi
+
+bashio::log.notice "****************************************************************************************************"
+bashio::log.notice
+bashio::log.notice "Migration was successful!"
+bashio::log.notice
+bashio::log.notice "You can safely uninstall the ${from} (${from_name}) app now"
+bashio::log.notice
+bashio::log.notice "IMPORTANT: Do not try to start the original ${from} (${from_name}) app"
+bashio::log.notice "when the new ${to} (${to_name}) app is running, because"
+bashio::log.notice "they have identical internal states!!!"
+bashio::log.notice
+bashio::log.notice "IMPORTANT: Refresh Home Assistant's UI (web page) to reflect the changes done by this script!"
+bashio::log.notice
+bashio::log.notice "****************************************************************************************************"
