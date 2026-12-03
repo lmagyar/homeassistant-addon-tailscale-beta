@@ -17,16 +17,6 @@ declare tailscale_address_ipv6
 
 declare result
 
-echo ">>>>>>>>>>" > /proc/1/fd/1
-iptables -t nat -S PREROUTING > /proc/1/fd/1
-iptables -t nat -S OUTPUT > /proc/1/fd/1
-iptables -S INPUT > /proc/1/fd/1
-ip6tables -t nat -S PREROUTING > /proc/1/fd/1
-ip6tables -t nat -S OUTPUT > /proc/1/fd/1
-ip6tables -S INPUT > /proc/1/fd/1
-echo "<<<<<<<<<<" > /proc/1/fd/1
-
-
 tailscale_address_ipv4=$(/opt/tailscale ip -4 2>/dev/null || true)
 tailscale_address_ipv6=$(/opt/tailscale ip -6 2>/dev/null || true)
 
