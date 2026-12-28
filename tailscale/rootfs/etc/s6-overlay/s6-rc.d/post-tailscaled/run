@@ -189,11 +189,11 @@ if keyexpiry=$(/opt/tailscale status --self=true --peers=false --json | jq -rce 
   bashio::log.warning \
     "The connection's key will expire on: ${keyexpiry}"
   bashio::log.warning \
-    "Consider disabling key expiry to avoid losing connection to your Home Assistant device."
+    "Consider disabling key expiry to avoid losing connection to your Home Assistant device"
   bashio::log.warning \
-    "You can use the Machines page (https://login.tailscale.com/admin/machines) of Tailscale's admin console to disable key expiry."
+    "You can use the Machines page (https://login.tailscale.com/admin/machines) of Tailscale's admin console to disable key expiry"
   bashio::log.warning \
-    "Please check your configuration based on the app's documentation under the \"Configuration\" section."
+    "Please check your configuration based on the app's documentation under the \"Configuration\" section"
 
   # Create persistent notification also, but only once
   if ! bashio::fs.file_exists "/data/key_expiry_notification_is_done"; then
@@ -206,6 +206,29 @@ if keyexpiry=$(/opt/tailscale status --self=true --peers=false --json | jq -rce 
           "Please check your configuration based on the app's documentation under the \"Configuration\" section.")")
     if api.core POST services/persistent_notification/create "${attributes}" -w > /dev/null; then
       touch "/data/key_expiry_notification_is_done"
+    fi
+  fi
+fi
+
+# Warn about disabled watchdog
+if bashio::var.false "$(bashio::app.watchdog)"; then
+  bashio::log.warning \
+    "The app's Watchdog is disabled"
+  bashio::log.warning \
+    "Consider enabling Watchdog on the app's Info tab"
+  bashio::log.warning \
+    "Please check your configuration based on the app's documentation under the \"Configuration\" section"
+
+  # Create persistent notification also, but only once
+  if ! bashio::fs.file_exists "/data/watchdog_notification_is_done"; then
+    attributes=$(bashio::var.json \
+        title "Tailscale App" \
+        message "$(printf "%s\n\n" \
+          "**The app's Watchdog is disabled!**" \
+          "Consider enabling Watchdog on the app's Info tab." \
+          "Please check your configuration based on the app's documentation under the \"Configuration\" section.")")
+    if api.core POST services/persistent_notification/create "${attributes}" -w > /dev/null; then
+      touch "/data/watchdog_notification_is_done"
     fi
   fi
 fi
@@ -231,15 +254,6 @@ then
   for route in "${colliding_routes[@]}"; do
     bashio::log.warning "  ${route}"
   done
-fi
-
-# Warn about invalid certificate service configuration (can't be checked by the UI)
-if (bashio::config.has_value "lets_encrypt_certfile" && ! bashio::config.has_value "lets_encrypt_keyfile") ||
-  (! bashio::config.has_value "lets_encrypt_certfile" && bashio::config.has_value "lets_encrypt_keyfile");
-then
-  log-error-with-banner \
-    "Both 'lets_encrypt' options ('lets_encrypt_certfile' and 'lets_encrypt_keyfile')" \
-    "has to be specified or omitted together."
 fi
 
 # Notify about userspace networking

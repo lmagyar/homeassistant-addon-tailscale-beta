@@ -77,7 +77,15 @@ their interface.
 
 https://console.tailscale.com/
 
-## App configuration
+Consider enabling Watchdog on the app's Info tab. Then Home Assistant restarts
+the app not only when it crashes, but also when it reports itself unhealthy 3
+times in a row, checked every 30s. The app is unhealthy if Tailscale loses its
+connection to the control servers for over 5 minutes, or can't connect within an
+hour after a (re)start.
+
+**Note:** _The app can't detect broken DERP or related features (e.g., Funnel)
+while still connected to the control servers. In that case, restart it
+manually._
 
 **Note:** _Remember to restart the app when the configuration is changed._
 
@@ -635,7 +643,7 @@ Try to enable it only, when you experience temporary connection dropouts,
 usually within few minutes after app start that exists for approx. 15 minutes.
 During the dropout you can see repeating `map response long-poll timed out!` log
 entries and the device is shown as disconnected on the [Machines
-page][tailscale_machines] of the admin console. After the dropup you see
+page][tailscale_machines] of the admin console. After the dropout you see
 `forcing port 443 dial due to recent noise dial` log entry, the app reconnects
 and usually remains connected, though not always. The root cause is unknown. In
 this case enabling this option can eliminate the temporary dropout.
@@ -670,7 +678,7 @@ app behavior.
 **Note:** If you access Home Assistant directly via the tailnet, without using
 Serve or Funnel (ie. without using `share_homeassistant` or `services` options):
 
-- If you access Home Assistant with it's tailnet address (IP or url), and
+- If you access Home Assistant with its tailnet address (IP or url), and
   `userspace_networking` is disabled (default), Home Assistant sees incoming
   traffic originating from the tailnet (100.x.x.x addresses), in this case users
   need "local access only" to be disabled in their settings. Though when
@@ -678,9 +686,9 @@ Serve or Funnel (ie. without using `share_homeassistant` or `services` options):
   originating from the localhost (127.0.0.1), and you don't need to disable
   "local access only".
 
-- On the other hand, if you access Home Assistant with it's LAN address (via
+- On the other hand, if you access Home Assistant with its LAN address (via
   subnet routing), and `snat_subnet_routes` is enabled (default), Home Assistant
-  sees incoming traffic originating from it's LAN IP (whether
+  sees incoming traffic originating from its LAN IP (whether
   `userspace_networking` is enabled or not), and you don't need to disable
   "local access only" in the users' settings.
 
@@ -729,19 +737,6 @@ More information: [What is 100.100.100.100][tailscale_info_quad100],
 that you always have to use the fully qualified domain name instead of only the
 device name, i.e. `ping some-tailnet-device.tail1234.ts.net` works, but `ping
 some-tailnet-device` does not work.
-
-## Healthcheck
-
-Tailscale is quite resilient and can recover from nearly any network change. In
-case it fails to recover, the app's health is set unhealthy. The app's
-health is checked by Home Assistant in each 30s, and if it reports itself 3
-times unhealthy in a row, the app will be restarted.
-
-The app's health is set unhealthy:
-
-- Once it was online and gets offline for longer than 5 minutes.
-
-- After a (re)start can't get online for longer than 1 hour.
 
 ## Support
 
