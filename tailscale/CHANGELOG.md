@@ -4,7 +4,10 @@
 
 - Merge released changes from community app
   - Recommend enabling the Watchdog option in docs ([@aaabramov](https://github.com/aaabramov))
+  - Mention confirming the HTTP server settings after restart ([@druelle-mobile](https://github.com/druelle-mobile))
   - Log warning when watchdog is disabled
+  - Remove temporary workaround for missing owner filter for tailscaled on ingress DNS proxy's inward OUTPUT chain (HA OS 19.0 is released)
+  - Fix and update the NGINX configuration
   - Common log-formatter service for magicdns-ingress-ipv4-proxies and web services
   - Refactor finish scripts
   - Update App base image to v22.0.1
